@@ -1,0 +1,313 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Jira Automation - Compute Stack
+  ECS Fargate cluster, LangGraph agent task definition,
+  EventBridge Pipe (SQS → ECS), S3 draft storage, CloudWatch log group
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: jira-automation
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  ECRImageUri:
+    Type: String
+    Description: >
+      ECR image URI for the LangGraph Jira automation container
+      e.g. 123456789.dkr.ecr.us-east-1.amazonaws.com/jira-automation:latest
+  TaskCpu:
+    Type: Number
+    Default: 1024
+    AllowedValues: [512, 1024, 2048, 4096]
+    Description: Fargate task CPU units (1024 = 1 vCPU)
+  TaskMemory:
+    Type: Number
+    Default: 2048
+    AllowedValues: [1024, 2048, 4096, 8192]
+    Description: Fargate task memory in MB
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [7, 14, 30, 60, 90]
+  BedrockRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS region where Bedrock models are available
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-3-5-sonnet-20241022-v2:0
+
+Resources:
+
+  # ── S3: Draft Ticket Storage ──────────────────────────────────────────
+  DraftsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub ${ProjectName}-${Environment}-drafts-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldDrafts
+            Status: Enabled
+            ExpirationInDays: 90
+            NoncurrentVersionExpirationInDays: 30
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── CloudWatch Log Group ──────────────────────────────────────────────
+  AgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${ProjectName}/${Environment}/agent
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── ECS Cluster ───────────────────────────────────────────────────────
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub ${ProjectName}-${Environment}
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+      Configuration:
+        ExecuteCommandConfiguration:
+          Logging: DEFAULT
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── ECS Task Definition ───────────────────────────────────────────────
+  AgentTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-${Environment}-agent
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !ImportValue
+        Fn::Sub: ${ProjectName}-${Environment}-ECSExecutionRoleArn
+      TaskRoleArn: !ImportValue
+        Fn::Sub: ${ProjectName}-${Environment}-ECSTaskRoleArn
+      ContainerDefinitions:
+        - Name: langgraph-agent
+          Image: !Ref ECRImageUri
+          Essential: true
+          Environment:
+            - Name: ENVIRONMENT
+              Value: !Ref Environment
+            - Name: PROJECT_NAME
+              Value: !Ref ProjectName
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: BEDROCK_REGION
+              Value: !Ref BedrockRegion
+            - Name: BEDROCK_MODEL_ID
+              Value: !Ref BedrockModelId
+            - Name: DB_HOST
+              Value: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-AuroraEndpoint
+            - Name: DB_PORT
+              Value: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-AuroraPort
+            - Name: DB_NAME
+              Value: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-DBName
+            - Name: INCIDENT_QUEUE_URL
+              Value: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-IncidentQueueUrl
+            - Name: DRAFT_REVIEW_QUEUE_URL
+              Value: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-DraftReviewQueueUrl
+            - Name: DRAFTS_BUCKET
+              Value: !Ref DraftsBucket
+            - Name: REVIEWER_SNS_TOPIC_ARN
+              Value: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-ReviewerTopicArn
+          Secrets:
+            - Name: DB_PASSWORD
+              ValueFrom: !Sub
+                - '${SecretArn}:password::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-DBPasswordSecretArn
+            - Name: JIRA_URL
+              ValueFrom: !Sub
+                - '${SecretArn}:jira_url::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+            - Name: JIRA_USERNAME
+              ValueFrom: !Sub
+                - '${SecretArn}:jira_username::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+            - Name: JIRA_API_TOKEN
+              ValueFrom: !Sub
+                - '${SecretArn}:jira_api_token::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+            - Name: JIRA_PROJECT_KEY
+              ValueFrom: !Sub
+                - '${SecretArn}:jira_project_key::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+            - Name: CONFLUENCE_URL
+              ValueFrom: !Sub
+                - '${SecretArn}:confluence_url::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+            - Name: CONFLUENCE_SPACE_KEY
+              ValueFrom: !Sub
+                - '${SecretArn}:confluence_space_key::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref AgentLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: agent
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - python -c "import sys; sys.exit(0)"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+          StopTimeout: 120
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── EventBridge Pipe: SQS → ECS Fargate ──────────────────────────────
+  # Polls IncidentQueue; on message arrival, launches a Fargate task
+  # with the SQS message body injected as INCIDENT_PAYLOAD env var override.
+  IncidentPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: !Sub ${ProjectName}-${Environment}-incident-pipe
+      Description: Routes incident messages from SQS to ECS Fargate LangGraph agent
+      RoleArn: !ImportValue
+        Fn::Sub: ${ProjectName}-${Environment}-EventBridgePipeRoleArn
+      Source: !ImportValue
+        Fn::Sub: ${ProjectName}-${Environment}-IncidentQueueArn
+      SourceParameters:
+        SqsQueueParameters:
+          BatchSize: 1  # one incident per task — keep state isolated
+          MaximumBatchingWindowInSeconds: 0
+      Target: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-${Environment}
+      TargetParameters:
+        EcsTaskParameters:
+          TaskDefinitionArn: !Ref AgentTaskDefinition
+          LaunchType: FARGATE
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              Subnets:
+                - !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-PrivateSubnet1Id
+                - !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-PrivateSubnet2Id
+              SecurityGroups:
+                - !ImportValue
+                    Fn::Sub: ${ProjectName}-${Environment}-ECSSecurityGroupId
+              AssignPublicIp: DISABLED
+          Overrides:
+            ContainerOverrides:
+              - Name: langgraph-agent
+                Environment:
+                  # Pass SQS message body as env var into the container
+                  - Name: INCIDENT_PAYLOAD
+                    Value: <$.body>
+          TaskCount: 1
+          EnableECSManagedTags: true
+          PropagateTagsFromTaskDefinition: TASK_DEFINITION
+
+  # ── CloudWatch Dashboard ──────────────────────────────────────────────
+  AgentDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub ${ProjectName}-${Environment}-agent
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "properties": {
+                "title": "Incident Queue Depth",
+                "metrics": [
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${ProjectName}-${Environment}-incidents"],
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${ProjectName}-${Environment}-incidents-dlq", {"color": "#d62728"}]
+                ],
+                "period": 60,
+                "stat": "Average",
+                "view": "timeSeries"
+              }
+            },
+            {
+              "type": "metric",
+              "properties": {
+                "title": "ECS Task Count",
+                "metrics": [
+                  ["AWS/ECS", "RunningTaskCount", "ClusterName", "${ProjectName}-${Environment}"]
+                ],
+                "period": 60,
+                "stat": "Average"
+              }
+            },
+            {
+              "type": "log",
+              "properties": {
+                "title": "Agent Logs (last 20 lines)",
+                "query": "SOURCE '/ecs/${ProjectName}/${Environment}/agent' | fields @timestamp, @message | sort @timestamp desc | limit 20",
+                "view": "table",
+                "region": "${AWS::Region}"
+              }
+            }
+          ]
+        }
+
+Outputs:
+  ECSClusterName:
+    Value: !Ref ECSCluster
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-ECSClusterName
+
+  AgentTaskDefinitionArn:
+    Value: !Ref AgentTaskDefinition
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-AgentTaskDefinitionArn
+
+  DraftsBucketName:
+    Value: !Ref DraftsBucket
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-DraftsBucketName
+
+  DashboardUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${ProjectName}-${Environment}-agent

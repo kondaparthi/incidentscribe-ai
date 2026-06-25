@@ -1,0 +1,215 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Jira Automation - Lambda Finalizer Stack
+  Approval Lambda + API Gateway for human-in-the-loop review.
+  Triggered by authenticated reviewer via POST /approve or /reject.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: jira-automation
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  LambdaCodeBucket:
+    Type: String
+    Description: S3 bucket containing the Lambda deployment package
+  LambdaCodeKey:
+    Type: String
+    Default: lambda/finalizer.zip
+    Description: S3 key for the Lambda zip
+
+Resources:
+
+  # ── Lambda Layer (shared agent code) ─────────────────────────────────
+  AgentCodeLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub ${ProjectName}-${Environment}-agent-code
+      Description: Shared agent code (atlassian.py, vector_store.py, config.py)
+      Content:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: lambda/layer.zip
+      CompatibleRuntimes:
+        - python3.12
+
+  # ── Lambda Function ───────────────────────────────────────────────────
+  FinalizerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Environment}-finalizer
+      Description: Human-in-the-loop approval handler — creates Jira + Confluence on approve
+      Runtime: python3.12
+      Handler: handler.handler
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      Layers:
+        - !Ref AgentCodeLayer
+      Role: !GetAtt FinalizerRole.Arn
+      Timeout: 120
+      MemorySize: 512
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          PROJECT_NAME: !Ref ProjectName
+          AWS_REGION: !Ref AWS::Region
+          DB_HOST: !ImportValue
+            Fn::Sub: ${ProjectName}-${Environment}-AuroraEndpoint
+          DB_PORT: !ImportValue
+            Fn::Sub: ${ProjectName}-${Environment}-AuroraPort
+          DB_NAME: !ImportValue
+            Fn::Sub: ${ProjectName}-${Environment}-DBName
+          DB_USER: jiraagent
+          DB_PASSWORD: !Sub
+            - '{{resolve:secretsmanager:${DbSecretArn}:SecretString:password}}'
+            - DbSecretArn: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-DBPasswordSecretArn
+          INCIDENT_QUEUE_URL: !ImportValue
+            Fn::Sub: ${ProjectName}-${Environment}-IncidentQueueUrl
+          DRAFTS_BUCKET: !ImportValue
+            Fn::Sub: ${ProjectName}-${Environment}-DraftsBucketName
+          JIRA_URL: !Sub
+            - '{{resolve:secretsmanager:${JiraSecretArn}:SecretString:jira_url}}'
+            - JiraSecretArn: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+          JIRA_USERNAME: !Sub
+            - '{{resolve:secretsmanager:${JiraSecretArn}:SecretString:jira_username}}'
+            - JiraSecretArn: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+          JIRA_API_TOKEN: !Sub
+            - '{{resolve:secretsmanager:${JiraSecretArn}:SecretString:jira_api_token}}'
+            - JiraSecretArn: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+          JIRA_PROJECT_KEY: !Sub
+            - '{{resolve:secretsmanager:${JiraSecretArn}:SecretString:jira_project_key}}'
+            - JiraSecretArn: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+          CONFLUENCE_URL: !Sub
+            - '{{resolve:secretsmanager:${JiraSecretArn}:SecretString:confluence_url}}'
+            - JiraSecretArn: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+          CONFLUENCE_SPACE_KEY: !Sub
+            - '{{resolve:secretsmanager:${JiraSecretArn}:SecretString:confluence_space_key}}'
+            - JiraSecretArn: !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+      VpcConfig:
+        SubnetIds:
+          - !ImportValue
+              Fn::Sub: ${ProjectName}-${Environment}-PrivateSubnet1Id
+          - !ImportValue
+              Fn::Sub: ${ProjectName}-${Environment}-PrivateSubnet2Id
+        SecurityGroupIds:
+          - !ImportValue
+              Fn::Sub: ${ProjectName}-${Environment}-ECSSecurityGroupId
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── Lambda IAM Role ───────────────────────────────────────────────────
+  FinalizerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-${Environment}-finalizer-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: FinalizerPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: S3DraftAccess
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub
+                  - arn:aws:s3:::${Bucket}/*
+                  - Bucket: !ImportValue
+                      Fn::Sub: ${ProjectName}-${Environment}-DraftsBucketName
+              - Sid: SecretsAccess
+                Effect: Allow
+                Action: [secretsmanager:GetSecretValue]
+                Resource:
+                  - !ImportValue
+                      Fn::Sub: ${ProjectName}-${Environment}-DBPasswordSecretArn
+                  - !ImportValue
+                      Fn::Sub: ${ProjectName}-${Environment}-JiraCredentialsSecretArn
+              - Sid: SNSPublish
+                Effect: Allow
+                Action: [sns:Publish]
+                Resource: !ImportValue
+                  Fn::Sub: ${ProjectName}-${Environment}-ReviewerTopicArn
+
+  # ── API Gateway (HTTP API — cheaper than REST for this use case) ──────
+  ApprovalApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${ProjectName}-${Environment}-approval-api
+      ProtocolType: HTTP
+      Description: Reviewer approval/rejection endpoint for incident ticket drafts
+
+  ApprovalIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ApprovalApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt FinalizerFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  ApproveRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApprovalApi
+      RouteKey: POST /approve
+      Target: !Sub integrations/${ApprovalIntegration}
+      AuthorizationType: AWS_IAM
+
+  RejectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApprovalApi
+      RouteKey: POST /reject
+      Target: !Sub integrations/${ApprovalIntegration}
+      AuthorizationType: AWS_IAM
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ApprovalApi
+      StageName: !Ref Environment
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+
+  ApiLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt FinalizerFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApprovalApi}/*/*
+
+Outputs:
+  FinalizerFunctionArn:
+    Value: !GetAtt FinalizerFunction.Arn
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-FinalizerFunctionArn
+
+  ApprovalApiUrl:
+    Value: !Sub https://${ApprovalApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-ApprovalApiUrl
+
+  ApproveEndpoint:
+    Value: !Sub https://${ApprovalApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/approve
+    Description: POST with {"draft_s3_key":"...", "action":"approve", "reviewer":"name"}

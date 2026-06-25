@@ -1,0 +1,206 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Jira Automation - Data Stack
+  Aurora PostgreSQL (pgvector for RAG), Secrets Manager for Jira/Confluence/DB credentials
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: jira-automation
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  DBName:
+    Type: String
+    Default: jiraautomation
+  DBUsername:
+    Type: String
+    Default: jiraagent
+    NoEcho: true
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.medium
+    AllowedValues:
+      - db.t4g.medium
+      - db.r8g.large
+      - db.r8g.xlarge
+  JiraUrl:
+    Type: String
+    Description: e.g. https://yourcompany.atlassian.net
+  JiraUsername:
+    Type: String
+    Description: Jira account email
+  JiraApiToken:
+    Type: String
+    NoEcho: true
+    Description: Jira API token
+  JiraProjectKey:
+    Type: String
+    Description: e.g. OPS
+  ConfluenceUrl:
+    Type: String
+    Description: e.g. https://yourcompany.atlassian.net/wiki
+  ConfluenceSpaceKey:
+    Type: String
+    Description: Confluence space key for incident reports
+
+Resources:
+
+  # ── DB Password (auto-generated) ─────────────────────────────────────
+  DBPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub /${ProjectName}/${Environment}/db/password
+      Description: Aurora master password for jira-automation
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username": "${DBUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: '"@/\'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── Jira/Confluence Credentials ───────────────────────────────────────
+  JiraCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub /${ProjectName}/${Environment}/jira/credentials
+      Description: Jira API credentials for the automation agent
+      SecretString: !Sub |
+        {
+          "jira_url": "${JiraUrl}",
+          "jira_username": "${JiraUsername}",
+          "jira_api_token": "${JiraApiToken}",
+          "jira_project_key": "${JiraProjectKey}",
+          "confluence_url": "${ConfluenceUrl}",
+          "confluence_space_key": "${ConfluenceSpaceKey}"
+        }
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── Aurora Cluster Subnet Group ───────────────────────────────────────
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub ${ProjectName}-${Environment} Aurora subnet group
+      SubnetIds:
+        - !ImportValue
+            Fn::Sub: ${ProjectName}-${Environment}-PrivateSubnet1Id
+        - !ImportValue
+            Fn::Sub: ${ProjectName}-${Environment}-PrivateSubnet2Id
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ── Aurora PostgreSQL Cluster ─────────────────────────────────────────
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBClusterIdentifier: !Sub ${ProjectName}-${Environment}-cluster
+      Engine: aurora-postgresql
+      EngineVersion: '16.4'
+      DatabaseName: !Ref DBName
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DBPasswordSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VpcSecurityGroupIds:
+        - !ImportValue
+            Fn::Sub: ${ProjectName}-${Environment}-AuroraSecurityGroupId
+      StorageEncrypted: true
+      DeletionProtection: true
+      BackupRetentionPeriod: 7
+      PreferredBackupWindow: 03:00-04:00
+      PreferredMaintenanceWindow: sun:04:00-sun:05:00
+      EnableCloudwatchLogsExports:
+        - postgresql
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  AuroraInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBClusterIdentifier: !Ref AuroraCluster
+      DBInstanceIdentifier: !Sub ${ProjectName}-${Environment}-instance-1
+      DBInstanceClass: !Ref DBInstanceClass
+      Engine: aurora-postgresql
+      PubliclyAccessible: false
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt RDSMonitoringRole.Arn
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── RDS Enhanced Monitoring Role ──────────────────────────────────────
+  RDSMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-${Environment}-rds-monitoring
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: monitoring.rds.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole
+
+  # ── Secret Rotation (optional but recommended) ────────────────────────
+  DBSecretRotationSchedule:
+    Type: AWS::SecretsManager::RotationSchedule
+    DependsOn: AuroraInstance
+    Properties:
+      SecretId: !Ref DBPasswordSecret
+      HostedRotationLambda:
+        RotationType: PostgreSQLSingleUser
+        RotationLambdaName: !Sub ${ProjectName}-${Environment}-db-rotation
+        VpcSecurityGroupIds: !ImportValue
+          Fn::Sub: ${ProjectName}-${Environment}-AuroraSecurityGroupId
+        VpcSubnetIds: !Join
+          - ','
+          - - !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-PrivateSubnet1Id
+            - !ImportValue
+                Fn::Sub: ${ProjectName}-${Environment}-PrivateSubnet2Id
+      RotationRules:
+        AutomaticallyAfterDays: 30
+
+Outputs:
+  AuroraClusterEndpoint:
+    Value: !GetAtt AuroraCluster.Endpoint.Address
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-AuroraEndpoint
+
+  AuroraClusterPort:
+    Value: !GetAtt AuroraCluster.Endpoint.Port
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-AuroraPort
+
+  DBName:
+    Value: !Ref DBName
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-DBName
+
+  DBPasswordSecretArn:
+    Value: !Ref DBPasswordSecret
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-DBPasswordSecretArn
+
+  JiraCredentialsSecretArn:
+    Value: !Ref JiraCredentialsSecret
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-JiraCredentialsSecretArn

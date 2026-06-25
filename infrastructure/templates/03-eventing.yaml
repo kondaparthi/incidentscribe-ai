@@ -1,0 +1,187 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Jira Automation - Eventing Stack
+  SQS queue for incident ingestion, SNS topic for human-in-the-loop review notifications,
+  EventBridge rules for ECS task triggering and DLQ alerting
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: jira-automation
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  ReviewerEmail:
+    Type: String
+    Description: Email address to receive draft ticket review notifications
+  MessageRetentionSeconds:
+    Type: Number
+    Default: 86400  # 24 hours
+    Description: How long incident messages wait in SQS before being processed
+  VisibilityTimeoutSeconds:
+    Type: Number
+    Default: 900  # 15 minutes — must be >= ECS task max runtime
+    Description: SQS visibility timeout; set >= expected LangGraph pipeline runtime
+
+Resources:
+
+  # ── Dead Letter Queue ─────────────────────────────────────────────────
+  IncidentDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Environment}-incidents-dlq
+      MessageRetentionPeriod: 1209600  # 14 days
+      KmsMasterKeyId: alias/aws/sqs
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── Incident Ingestion Queue ──────────────────────────────────────────
+  IncidentQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Environment}-incidents
+      VisibilityTimeout: !Ref VisibilityTimeoutSeconds
+      MessageRetentionPeriod: !Ref MessageRetentionSeconds
+      KmsMasterKeyId: alias/aws/sqs
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt IncidentDLQ.Arn
+        maxReceiveCount: 3
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  IncidentQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref IncidentQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeSend
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt IncidentQueue.Arn
+
+  # ── Draft Review Queue (human-in-the-loop) ────────────────────────────
+  # After LangGraph generates a draft Jira ticket, it posts here.
+  # Reviewer approves/rejects via SNS notification → Lambda finalizes.
+  DraftReviewQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Environment}-draft-review
+      VisibilityTimeout: 3600  # 1 hour for reviewer response window
+      MessageRetentionPeriod: 86400
+      KmsMasterKeyId: alias/aws/sqs
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── SNS Topic: Reviewer Notification ─────────────────────────────────
+  ReviewerNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${ProjectName}-${Environment}-reviewer-notifications
+      KmsMasterKeyId: alias/aws/sns
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref ReviewerEmail
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── SNS Topic: Ops Alerts (DLQ, failures) ────────────────────────────
+  OpsAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${ProjectName}-${Environment}-ops-alerts
+      KmsMasterKeyId: alias/aws/sns
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref ReviewerEmail
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── CloudWatch Alarm: DLQ depth ───────────────────────────────────────
+  DLQDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-${Environment}-dlq-messages
+      AlarmDescription: Incidents landing in DLQ — pipeline failure
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt IncidentDLQ.QueueName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref OpsAlertTopic
+      TreatMissingData: notBreaching
+
+  # ── EventBridge: Trigger ECS on new SQS message ───────────────────────
+  # EventBridge Pipes would be ideal; using a scheduled poller rule here
+  # as a simpler pattern compatible with existing ECS task approach.
+  # For EventBridge Pipes approach, deploy separately via CLI/CDK.
+  ECSPollRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${ProjectName}-${Environment}-poll-incidents
+      Description: Periodic poll to trigger ECS Fargate task when incidents queue is non-empty
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      # Target is the ECS cluster/task — defined in compute stack and referenced here
+      # via SSM param to avoid circular dependency between stacks
+      Targets:
+        - Id: IncidentQueuePoller
+          Arn: !Sub arn:aws:events:${AWS::Region}:${AWS::AccountId}:event-bus/default
+          # Actual ECS target is wired in compute stack via EventBridge Pipe
+
+Outputs:
+  IncidentQueueUrl:
+    Value: !Ref IncidentQueue
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-IncidentQueueUrl
+
+  IncidentQueueArn:
+    Value: !GetAtt IncidentQueue.Arn
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-IncidentQueueArn
+
+  DraftReviewQueueUrl:
+    Value: !Ref DraftReviewQueue
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-DraftReviewQueueUrl
+
+  DraftReviewQueueArn:
+    Value: !GetAtt DraftReviewQueue.Arn
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-DraftReviewQueueArn
+
+  ReviewerNotificationTopicArn:
+    Value: !Ref ReviewerNotificationTopic
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-ReviewerTopicArn
+
+  OpsAlertTopicArn:
+    Value: !Ref OpsAlertTopic
+    Export:
+      Name: !Sub ${ProjectName}-${Environment}-OpsAlertTopicArn
